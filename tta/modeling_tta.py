@@ -6,17 +6,14 @@ import torch
 import torch.utils.checkpoint
 from torch import nn
 from torch.nn import CrossEntropyLoss
-from transformers import BertModel
+from transformers import BertConfig, BertPreTrainedModel
 
 from transformers.modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPoolingAndCrossAttentions,
+    MaskedLMOutput,
 )
-from transformers.modeling_utils import (
-    apply_chunking_to_forward,
-    find_pruneable_heads_and_indices,
-    prune_linear_layer,
-)
+from transformers.pytorch_utils import apply_chunking_to_forward
 from transformers.models.bert.modeling_bert import BertSelfOutput, BertIntermediate, BertOutput, BertLMPredictionHead, \
     BertPooler
 from transformers.utils import logging
@@ -38,9 +35,12 @@ class TTAEmbeddings(nn.Module):
         self.LayerNorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.dropout = nn.Dropout(config.hidden_dropout_prob)
 
-        # position_ids (1, len position emb) is contiguous in memory and exported when serialized
-        self.register_buffer("position_ids", torch.arange(config.max_position_embeddings).expand((1, -1)))
-        self.position_embedding_type = getattr(config, "position_embedding_type", "absolute")
+    @property
+    def position_ids(self):
+        # BERT checkpoints do not store this deterministic sequence. Derive it
+        # on the active device, including after a meta-device checkpoint load.
+        return torch.arange(self.position_embeddings.num_embeddings,
+                            device=self.position_embeddings.weight.device)[None, :]
 
     def forward(
             self, input_ids=None, token_type_ids=None, position_ids=None, inputs_embeds=None, past_key_values_length=0
@@ -53,19 +53,20 @@ class TTAEmbeddings(nn.Module):
         seq_length = input_shape[1]
 
         if position_ids is None:
+            if seq_length + past_key_values_length > self.position_embeddings.num_embeddings:
+                raise ValueError("Sequence exceeds max_position_embeddings")
             position_ids = self.position_ids[:, past_key_values_length: seq_length + past_key_values_length]
 
         if token_type_ids is None:
-            token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=self.position_ids.device)
+            token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=self.position_embeddings.weight.device)
 
         if inputs_embeds is None:
             inputs_embeds = self.word_embeddings(input_ids)
         token_type_embeddings = self.token_type_embeddings(token_type_ids)
 
         embeddings = inputs_embeds + token_type_embeddings
-        if self.position_embedding_type == "absolute":
-            position_embeddings = self.position_embeddings(position_ids)
-            embeddings += position_embeddings
+        position_embeddings = self.position_embeddings(position_ids).expand(input_shape[0], -1, -1)
+        embeddings += position_embeddings
         embeddings = self.LayerNorm(embeddings)
         embeddings = self.dropout(embeddings)
         return position_embeddings, embeddings
@@ -110,9 +111,10 @@ class TTASelfAttention(nn.Module):
             encoder_attention_mask=None,
             past_key_value=None,
             output_attentions=False,
+            return_query=False,
     ):
         mixed_query_layer = self.query(hidden_states)
-        self.query_hidden = mixed_query_layer
+
         # If this is instantiated as a cross-attention module, the keys
         # and values come from an encoder; the attention mask needs to be
         # such that the encoder's padding tokens are not attended to.
@@ -166,10 +168,14 @@ class TTASelfAttention(nn.Module):
         attention_scores = attention_scores / math.sqrt(self.attention_head_size)
         if attention_mask is not None:
             # Apply the attention mask is (precomputed for all layers in BertModel forward() function)
-            attention_scores = attention_scores + attention_mask
+            attention_scores = attention_scores + attention_mask.to(attention_scores.dtype)
 
         # Normalize the attention scores to probabilities.
         attention_probs = nn.Softmax(dim=-1)(attention_scores)
+        if attention_mask is not None:
+            # With no context (padding or a singleton), softmax over finite
+            # sentinels otherwise assigns probability to excluded positions.
+            attention_probs = attention_probs.masked_fill(attention_mask < 0, 0.0)
 
         # This is actually dropping out entire tokens to attend to, which might
         # seem a bit unusual, but is taken from the original Transformer paper.
@@ -189,7 +195,7 @@ class TTASelfAttention(nn.Module):
 
         if self.is_decoder:
             outputs = outputs + (past_key_value,)
-        return outputs
+        return (outputs, mixed_query_layer) if return_query else outputs
 
 
 class TTAAttention(nn.Module):
@@ -197,25 +203,10 @@ class TTAAttention(nn.Module):
         super().__init__()
         self.self = TTASelfAttention(config)
         self.output = BertSelfOutput(config)
-        self.pruned_heads = set()
 
     def prune_heads(self, heads):
-        if len(heads) == 0:
-            return
-        heads, index = find_pruneable_heads_and_indices(
-            heads, self.self.num_attention_heads, self.self.attention_head_size, self.pruned_heads
-        )
-
-        # Prune linear layers
-        self.self.query = prune_linear_layer(self.self.query, index)
-        self.self.key = prune_linear_layer(self.self.key, index)
-        self.self.value = prune_linear_layer(self.self.value, index)
-        self.output.dense = prune_linear_layer(self.output.dense, index, dim=1)
-
-        # Update hyper params and store pruned heads
-        self.self.num_attention_heads = self.self.num_attention_heads - len(heads)
-        self.self.all_head_size = self.self.attention_head_size * self.self.num_attention_heads
-        self.pruned_heads = self.pruned_heads.union(heads)
+        if heads:
+            raise NotImplementedError("T-TA shares keys and values across layers. Pass head_mask instead.")
 
     def forward(
             self,
@@ -227,7 +218,7 @@ class TTAAttention(nn.Module):
             past_key_value=None,
             output_attentions=False,
     ):
-        self_outputs = self.self(
+        self_outputs, query = self.self(
             hidden_states,
             attention_mask,
             head_mask,
@@ -235,8 +226,9 @@ class TTAAttention(nn.Module):
             encoder_attention_mask,
             past_key_value,
             output_attentions,
+            return_query=True,
         )
-        attention_output = self.output(self_outputs[0], self.self.query_hidden)
+        attention_output = self.output(self_outputs[0], query)
         outputs = (attention_output,) + self_outputs[1:]  # add attentions if we output them
         return outputs
 
@@ -390,6 +382,7 @@ class TTAEncoder(nn.Module):
                     layer_head_mask,
                     encoder_hidden_states,
                     encoder_attention_mask,
+                    use_reentrant=False,
                 )
             else:
                 layer_outputs = layer_module(
@@ -446,24 +439,41 @@ class BertPreTrainingHeads(nn.Module):
         return prediction_scores, seq_relationship_score
 
 
-class TTAModel(BertModel):
+class TTAModel(BertPreTrainedModel):
     def __init__(self, config, add_pooling_layer=True):
         super().__init__(config)
         self.config = config
 
+        if getattr(config, "position_embedding_type", "absolute") != "absolute":
+            raise ValueError("T-TA needs absolute position embeddings for its query stream.")
         self.embeddings = TTAEmbeddings(config)
         self.encoder = TTAEncoder(config)
 
         self.pooler = BertPooler(config) if add_pooling_layer else None
 
-        self.init_weights()
+        self.post_init()
+
+    def get_input_embeddings(self):
+        return self.embeddings.word_embeddings
+
+    def set_input_embeddings(self, value):
+        self.embeddings.word_embeddings = value
+
+    def _layer_masks(self, head_mask):
+        if head_mask is None:
+            return None
+        layers, heads = self.config.num_hidden_layers, self.config.num_attention_heads
+        if head_mask.shape == (heads,):
+            head_mask = head_mask.expand(layers, -1)
+        if head_mask.shape != (layers, heads):
+            raise ValueError(f"head_mask shape must be ({heads},) or ({layers}, {heads})")
+        return head_mask[:, None, :, None, None].to(self.embeddings.word_embeddings.weight)
 
     def creat_diagonal_mask(self, attention_mask, device):
-        dig_mask = torch.eye(attention_mask.shape[-1]).to(device)
-        dig_mask = torch.where(dig_mask == 0, 1, 0)
-        dig_mask = dig_mask * attention_mask.unsqueeze(1)
-        dig_mask = torch.transpose(dig_mask, 1, 2) * attention_mask.unsqueeze(1)
-        return torch.where(dig_mask > 0, 0., -10000.0).unsqueeze(1)
+        active = attention_mask.to(device=device, dtype=torch.bool)
+        context = active[:, :, None] & active[:, None, :]
+        context &= ~torch.eye(active.size(1), dtype=torch.bool, device=device)
+        return (~context[:, None]).float() * -10000.0
 
     def forward(
             self,
@@ -485,7 +495,7 @@ class TTAModel(BertModel):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         if self.config.is_decoder:
             use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -513,6 +523,8 @@ class TTAModel(BertModel):
         if token_type_ids is None:
             token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
 
+        if tuple(attention_mask.shape) != tuple(input_shape):
+            raise ValueError("attention_mask must have shape [batch, tokens]")
         extended_attention_mask = self.creat_diagonal_mask(attention_mask, device)
         encoder_extended_attention_mask = None
 
@@ -521,7 +533,7 @@ class TTAModel(BertModel):
         # attention_probs has shape bsz x n_heads x N x N
         # input head_mask has shape [num_heads] or [num_hidden_layers x num_heads]
         # and head_mask is converted to shape [num_hidden_layers x batch x num_heads x seq_length x seq_length]
-        head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)
+        head_mask = self._layer_masks(head_mask)
 
         embedding_output, combined_embedding = self.embeddings(
             input_ids=input_ids,
@@ -562,7 +574,10 @@ class TTALMModel(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.tta = TTAModel.from_pretrained(config, add_pooling_layer=False)
+        if isinstance(config, BertConfig):
+            self.tta = TTAModel(config, add_pooling_layer=False)
+        else:
+            self.tta = TTAModel.from_pretrained(config, add_pooling_layer=False)
         self.cls = BertLMPredictionHead(self.tta.config)
         self.config = self.tta.config
 
@@ -592,7 +607,7 @@ class TTALMModel(nn.Module):
             encoder_attention_mask=encoder_attention_mask,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
+            return_dict=True,
         )
 
         sequence_output = outputs[0]
@@ -600,8 +615,15 @@ class TTALMModel(nn.Module):
 
         masked_lm_loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()  # -100 index = padding token
-            masked_lm_loss = loss_fct(prediction_scores.view(-1, self.config.vocab_size), labels.view(-1))
+            if labels.shape != prediction_scores.shape[:2]:
+                raise ValueError("labels must have shape [batch, tokens]")
+            # Normalize over supervised positions only, even for an all-padding batch.
+            loss = CrossEntropyLoss(reduction="sum")(
+                prediction_scores.reshape(-1, self.config.vocab_size), labels.reshape(-1)
+            )
+            masked_lm_loss = loss / labels.ne(-100).sum().clamp_min(1)
 
-        output = (prediction_scores,) + outputs[2:]
-        return ((masked_lm_loss,) + output) if masked_lm_loss is not None else output
+        result = MaskedLMOutput(loss=masked_lm_loss, logits=prediction_scores,
+                                hidden_states=outputs.hidden_states, attentions=outputs.attentions)
+        # Historical callers unpack a tuple when no output style is requested.
+        return result if return_dict else result.to_tuple()
