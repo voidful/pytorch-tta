@@ -3,6 +3,7 @@
 A PyTorch implementation of ["Fast and Accurate Deep Bidirectional
 Language Representations for Unsupervised Learning"](https://aclanthology.org/2020.acl-main.76/).
 
+[Augmentation code](tta) · [Test cases](test_tta.py)
 
 ## Run a small example offline
 
